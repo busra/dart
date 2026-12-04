@@ -15,18 +15,21 @@ function localDateStr() {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+// Several new tabs can open at once (session restore, a burst of Cmd+T).
+// Picking and saving today's artwork runs under a lock shared by every
+// Dart tab, so the first tab picks and the rest reuse its choice.
+const PICK_LOCK = "dart-pick";
+
 async function init() {
   const todayStr = localDateStr();
-  const { today, seenIds = [] } = await chrome.storage.local.get(["today", "seenIds"]);
-
-  if (today?.date === todayStr) {
-    render(today.item);
-    await ensurePalette(today.item, true);
-    return;
-  }
-
+  let today;
   try {
-    await loadFresh();
+    const item = await navigator.locks.request(PICK_LOCK, async () => {
+      ({ today } = await chrome.storage.local.get(["today"]));
+      if (today?.date === todayStr) return today.item;
+      return pickAndSave(todayStr);
+    });
+    await showAndEnrich(item);
   } catch (err) {
     console.error("Failed to pick today's artwork:", err);
     // Fallback: show yesterday's item if we have one, otherwise the error state
@@ -38,10 +41,16 @@ async function init() {
   }
 }
 
-// Picks a new artwork, stores it as today's item and renders it.
-// Used on first load of the day and by the refresh button.
+// Picks a new artwork, stores it as today's item and shows it.
+// Used by the refresh button.
 async function loadFresh() {
   const todayStr = localDateStr();
+  const item = await navigator.locks.request(PICK_LOCK, () => pickAndSave(todayStr));
+  await showAndEnrich(item);
+}
+
+// Call with PICK_LOCK held
+async function pickAndSave(todayStr) {
   let { seenIds = [] } = await chrome.storage.local.get(["seenIds"]);
 
   let item;
@@ -56,24 +65,41 @@ async function loadFresh() {
       throw err;
     }
   }
-  // Show the artwork as soon as it's picked; the story and the colors
-  // follow when they arrive instead of holding up the first paint
   await chrome.storage.local.set({
     today: { date: todayStr, item },
     seenIds: [...seenIds, item.id],
   });
+  return item;
+}
+
+// Shows the artwork right away; the story and the colors follow when they
+// arrive instead of holding up the first paint. Each is looked up once per
+// artwork and saved with it.
+async function showAndEnrich(item) {
   render(item);
+  const needsBlurb = !item.fact && !item.blurbTried;
+  if (!needsBlurb && item.palette) return;
 
   const [blurb] = await Promise.all([
-    item.fact ? null : fetchBlurb(item),
-    ensurePalette(item, false),
+    needsBlurb ? fetchBlurb(item) : null,
+    ensurePalette(item),
   ]);
-  if (blurb) {
-    item.fact = blurb.text;
-    item.factUrl = blurb.url;
+  if (needsBlurb) {
+    item.blurbTried = true;
+    if (blurb) {
+      item.fact = blurb.text;
+      item.factUrl = blurb.url;
+    }
   }
-  await chrome.storage.local.set({ today: { date: todayStr, item } });
-  // A newer pick (refresh clicked meanwhile) owns the page now
+
+  // Write back only if this is still today's artwork: a refresh in this or
+  // another tab may have replaced it while we were fetching
+  await navigator.locks.request(PICK_LOCK, async () => {
+    const { today } = await chrome.storage.local.get(["today"]);
+    if (today?.item?.id === item.id) {
+      await chrome.storage.local.set({ today: { date: today.date, item } });
+    }
+  });
   if (currentItemId === item.id) render(item);
 }
 
@@ -305,23 +331,15 @@ function toItem(obj) {
 
 // --- Palette: derive page colors from the painting itself ---
 
-// Computes the palette once, stores it with the item and applies it.
+// Computes the palette once, stores it on the item and applies it.
 // render() applies a palette the item already carries.
-// persist=true also writes the updated item back (for cached items from
-// before this feature existed).
-async function ensurePalette(item, persist) {
+async function ensurePalette(item) {
   if (item.palette) return;
   const palette = await extractPalette(item.image);
   if (!palette) return;
   item.palette = palette;
   // The page may have moved on to another artwork while this ran
-  if (currentItemId !== item.id) return;
-  applyPalette(palette);
-  if (persist) {
-    await chrome.storage.local.set({
-      today: { date: localDateStr(), item },
-    });
-  }
+  if (currentItemId === item.id) applyPalette(palette);
 }
 
 // Dominant color via coarse RGB bucketing on a downscaled copy.
