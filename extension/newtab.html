@@ -1,0 +1,34 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Dart</title>
+  <link rel="stylesheet" href="newtab.css">
+</head>
+<body>
+  <main id="stage">
+    <div id="loading">Fetching today's artwork…</div>
+
+    <figure id="artwork" hidden>
+      <img id="art-image" alt="">
+      <figcaption id="label">
+        <button id="refresh" type="button" title="Show another artwork" aria-label="Show another artwork">&#8635;</button>
+        <h1 id="art-title"></h1>
+        <p id="art-artist"></p>
+        <p id="art-meta"></p>
+        <p id="art-fact"></p>
+        <div id="links">
+          <a id="fact-source" target="_blank" rel="noopener" hidden>From Wikipedia</a>
+          <a id="art-link" target="_blank" rel="noopener">View at the museum</a>
+        </div>
+        <p id="footer">Dart, art of the day</p>
+      </figcaption>
+    </figure>
+
+    <div id="error" hidden>
+      <p>Couldn't fetch today's artwork. Check your connection and refresh the tab.</p>
+    </div>
+  </main>
+  <script src="newtab.js"></script>
+</body>
+</html>

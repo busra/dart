@@ -1,0 +1,20 @@
+{
+  "loading": {
+    "message": "Fetching today's artwork…"
+  },
+  "errorText": {
+    "message": "Couldn't fetch today's artwork. Check your connection and refresh the tab."
+  },
+  "fromWikipedia": {
+    "message": "From Wikipedia"
+  },
+  "viewAtMuseum": {
+    "message": "View at the museum"
+  },
+  "showAnother": {
+    "message": "Show another artwork"
+  },
+  "limitReached": {
+    "message": "Enough wandering for today, see you tomorrow"
+  }
+}

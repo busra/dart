@@ -1,0 +1,20 @@
+{
+  "loading": {
+    "message": "Het kunstwerk van vandaag wordt opgehaald…"
+  },
+  "errorText": {
+    "message": "Het kunstwerk van vandaag kon niet worden opgehaald. Controleer je verbinding en vernieuw het tabblad."
+  },
+  "fromWikipedia": {
+    "message": "Van Wikipedia"
+  },
+  "viewAtMuseum": {
+    "message": "Bekijk in het museum"
+  },
+  "showAnother": {
+    "message": "Toon een ander kunstwerk"
+  },
+  "limitReached": {
+    "message": "Genoeg voor vandaag, tot morgen"
+  }
+}

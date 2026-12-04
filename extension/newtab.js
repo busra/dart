@@ -1,0 +1,460 @@
+const MET_BASE = "https://collectionapi.metmuseum.org/public/collection/v1";
+
+// Local date, not UTC: midnight rollover should follow the user's clock
+function localDateStr() {
+  const d = new Date();
+  const pad = (n) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+
+async function init() {
+  const todayStr = localDateStr();
+  const { today, seenIds = [] } = await chrome.storage.local.get(["today", "seenIds"]);
+
+  if (today?.date === todayStr) {
+    await ensurePalette(today.item, true);
+    render(today.item);
+    return;
+  }
+
+  try {
+    await loadFresh();
+  } catch (err) {
+    console.error("Failed to pick today's artwork:", err);
+    // Fallback: show yesterday's item if we have one, otherwise the error state
+    if (today?.item) {
+      render(today.item);
+    } else {
+      showError();
+    }
+  }
+}
+
+// Picks a new artwork, stores it as today's item and renders it.
+// Used on first load of the day and by the refresh button.
+async function loadFresh() {
+  const todayStr = localDateStr();
+  let { seenIds = [] } = await chrome.storage.local.get(["seenIds"]);
+
+  let item;
+  try {
+    item = await pickItemForDate(todayStr, seenIds);
+  } catch (err) {
+    // Every artwork in the pool has been shown: start the cycle over
+    if (err.message === "No unseen artworks left") {
+      seenIds = [];
+      item = await pickItemForDate(todayStr, seenIds);
+    } else {
+      throw err;
+    }
+  }
+  if (!item.fact) {
+    const blurb = await fetchBlurb(item);
+    if (blurb) {
+      item.fact = blurb.text;
+      item.factUrl = blurb.url;
+    }
+  }
+  await ensurePalette(item, false);
+  await chrome.storage.local.set({
+    today: { date: todayStr, item },
+    seenIds: [...seenIds, item.id],
+  });
+  render(item);
+}
+
+// Browser UI language decides the summary language; en is the fallback
+const UI_LANG = (chrome.i18n?.getUILanguage?.() || "en").slice(0, 2).toLowerCase();
+const SUMMARY_LANGS = ["tr", "nl"];
+
+// Short factual blurb from Wikipedia: the artwork's own page if it has one,
+// otherwise the artist's page. Fails silently: a missing blurb is fine.
+async function fetchBlurb(item) {
+  const rawArtist = item.artist && item.artist !== "Unknown artist" ? item.artist : null;
+  // The Met often appends a parenthetical ("Lippo Vanni (Lippo Vanni di
+  // Giovanni)") that breaks exact-title lookups; search with the clean name
+  const artist = rawArtist
+    ? rawArtist.replace(/\s*\(.*?\)\s*/g, " ").trim()
+    : null;
+
+  // Try the artwork title first (strip any parenthetical, Met titles are long)
+  const cleanTitle = item.title.replace(/\s*\(.*?\)\s*/g, " ").trim();
+  const artworkSummary = await wikiSummary(cleanTitle);
+  if (artworkSummary && isRelevant(artworkSummary.text, artist)) {
+    return localizedSummary(artworkSummary);
+  }
+
+  // Exact route: the Met often gives us the artist's Wikidata ID, which maps
+  // straight to the right Wikipedia page (immune to name ambiguity)
+  if (item.wikidata) {
+    const viaWikidata = await wikidataArtistSummary(item.wikidata);
+    if (viaWikidata) return localizedSummary(viaWikidata);
+  }
+
+  if (artist) {
+    const artistSummary = await wikiSummary(artist);
+    if (artistSummary) return localizedSummary(artistSummary);
+  }
+  return null;
+}
+
+async function wikidataArtistSummary(wikidataUrl) {
+  try {
+    const qid = wikidataUrl.match(/Q\d+/)?.[0];
+    if (!qid) return null;
+    const res = await fetch(
+      "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*" +
+        `&ids=${qid}&props=sitelinks&sitefilter=enwiki`
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    const title = data.entities?.[qid]?.sitelinks?.enwiki?.title;
+    if (!title) return null;
+    return wikiSummary(title);
+  } catch {
+    return null;
+  }
+}
+
+// If the browser runs in a supported language, look up the English page's
+// counterpart via langlinks and take the summary from that edition instead.
+// Any failure falls back to the English summary.
+async function localizedSummary(enSummary) {
+  if (!SUMMARY_LANGS.includes(UI_LANG)) return enSummary;
+  try {
+    const res = await fetch(
+      "https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*" +
+        `&prop=langlinks&lllang=${UI_LANG}&redirects=1&titles=${encodeURIComponent(enSummary.title)}`
+    );
+    if (!res.ok) return enSummary;
+    const data = await res.json();
+    const page = Object.values(data.query?.pages || {})[0];
+    const localTitle = page?.langlinks?.[0]?.["*"];
+    if (!localTitle) return enSummary;
+
+    const local = await wikiSummary(localTitle, UI_LANG);
+    return local || enSummary;
+  } catch {
+    return enSummary;
+  }
+}
+
+// A summary found by artwork title should mention the artist's surname,
+// otherwise it's probably an unrelated page that happens to share the name
+function isRelevant(text, artist) {
+  if (!artist) return false;
+  const parts = artist.trim().split(/\s+/);
+  const surname = parts[parts.length - 1];
+  return text.toLowerCase().includes(surname.toLowerCase());
+}
+
+async function wikiSummary(term, lang = "en") {
+  try {
+    const res = await fetch(
+      `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(term)}`
+    );
+    if (!res.ok) return null;
+    const data = await res.json();
+    // "standard" filters out disambiguation and missing pages
+    if (data.type !== "standard" || !data.extract) return null;
+    return {
+      title: data.title,
+      text: smartTruncate(data.extract),
+      url: data.content_urls?.desktop?.page || "",
+    };
+  } catch {
+    return null;
+  }
+}
+
+// Sentence-aware truncation: accumulates whole sentences up to ~maxChars,
+// never cuts mid-sentence. Masks common abbreviations (ca. 1810, St. Peter)
+// so their periods aren't mistaken for sentence ends.
+function smartTruncate(text, maxChars = 340) {
+  const ABBR = /\b(ca|c|cf|St|Mr|Mrs|Ms|Dr|Prof|Jr|Sr|no|vol|ed|b|d|r)\.(?=\s)/g;
+  const masked = text.replace(ABBR, (m) => m.replace(".", "\u0001"));
+  const sentences = masked.match(/[^.!?]*[.!?]+(?:\s+|$)/g) || [masked];
+
+  let out = "";
+  for (const s of sentences) {
+    if (out && (out + s).trim().length > maxChars) break;
+    out += s;
+  }
+  return (out || masked).trim().replace(/\u0001/g, ".");
+}
+
+async function pickItemForDate(dateStr, seenIds) {
+  // Phase 3: try date-based content first (Wikipedia "on this day")
+  const dateBased = await pickDateBased(dateStr, seenIds);
+  if (dateBased) return dateBased;
+
+  // Fallback: random artwork from the Met
+  return pickRandomMet(seenIds);
+}
+
+// TODO Phase 3: filter art-related events from the Wikipedia REST
+// "on this day" endpoint. Always falls through to random for now.
+async function pickDateBased(dateStr, seenIds) {
+  return null;
+}
+
+// The Met object-ID pool is cached for the day: refreshes reuse it
+// instead of re-fetching on every click
+async function getMetPool() {
+  const todayStr = localDateStr();
+  const { metPool } = await chrome.storage.local.get(["metPool"]);
+  if (metPool?.date === todayStr && metPool.ids?.length) return metPool.ids;
+
+  const ids = await fetchMetIds();
+  if (!ids?.length) throw new Error("Met returned no object IDs");
+
+  await chrome.storage.local.set({ metPool: { date: todayStr, ids } });
+  return ids;
+}
+
+// Primary: the /objects endpoint lists a department's object IDs directly,
+// without the /search endpoint (which has started returning HTTP 410).
+// Secondary: the old search path, in case /objects is unavailable too.
+async function fetchMetIds() {
+  try {
+    const res = await fetch(`${MET_BASE}/objects?departmentIds=11`);
+    if (res.ok) {
+      const { objectIDs } = await res.json();
+      if (objectIDs?.length) return objectIDs;
+    }
+  } catch (e) {
+    console.warn("Met /objects failed, trying /search:", e);
+  }
+
+  try {
+    const res = await fetch(
+      `${MET_BASE}/search?hasImages=true&departmentId=11&q=painting`
+    );
+    if (res.ok) {
+      const { objectIDs } = await res.json();
+      if (objectIDs?.length) return objectIDs;
+    }
+  } catch (e) {
+    console.warn("Met /search fallback failed:", e);
+  }
+
+  return null;
+}
+
+async function pickRandomMet(seenIds) {
+  const objectIDs = await getMetPool();
+
+  const seen = new Set(seenIds);
+  const candidates = objectIDs.filter((id) => !seen.has(id));
+  if (!candidates.length) throw new Error("No unseen artworks left");
+
+  // Retry until we hit a public-domain object with an image. The pool is
+  // unfiltered now, so allow more attempts than the old search-based pool.
+  for (let attempt = 0; attempt < 15; attempt++) {
+    const id = candidates[Math.floor(Math.random() * candidates.length)];
+    const objRes = await fetch(`${MET_BASE}/objects/${id}`);
+    if (!objRes.ok) continue;
+    const obj = await objRes.json();
+
+    if (obj.isPublicDomain && obj.primaryImageSmall) {
+      return {
+        id: obj.objectID,
+        title: obj.title || "Untitled",
+        artist: obj.artistDisplayName || "Unknown artist",
+        wikidata: obj.artistWikidata_URL || "",
+        date: obj.objectDate || "",
+        medium: obj.medium || "",
+        department: obj.department || "",
+        image: obj.primaryImageSmall,
+        url: obj.objectURL || "",
+        fact: "", // Phase 3: filled from the curated story pipeline
+      };
+    }
+  }
+  throw new Error("No suitable artwork found");
+}
+
+// --- Palette: derive page colors from the painting itself ---
+
+// Computes the palette once and stores it with the item; applies it if present.
+// persist=true also writes the updated item back (for cached items from
+// before this feature existed).
+async function ensurePalette(item, persist) {
+  if (!item.palette) {
+    const palette = await extractPalette(item.image);
+    if (palette) {
+      item.palette = palette;
+      if (persist) {
+        await chrome.storage.local.set({
+          today: { date: localDateStr(), item },
+        });
+      }
+    }
+  }
+  if (item.palette) applyPalette(item.palette);
+}
+
+// Dominant color via coarse RGB bucketing on a downscaled copy.
+// We only keep hue and saturation; lightness is fixed per role.
+async function extractPalette(imageUrl) {
+  try {
+    const res = await fetch(imageUrl);
+    if (!res.ok) return null;
+    const bitmap = await createImageBitmap(await res.blob());
+
+    const size = 48;
+    const canvas = new OffscreenCanvas(size, size);
+    const ctx = canvas.getContext("2d");
+    ctx.drawImage(bitmap, 0, 0, size, size);
+    const { data } = ctx.getImageData(0, 0, size, size);
+
+    const buckets = new Map();
+    for (let i = 0; i < data.length; i += 4) {
+      const r = data[i];
+      const g = data[i + 1];
+      const b = data[i + 2];
+      const key = `${r >> 5}-${g >> 5}-${b >> 5}`;
+      const e = buckets.get(key) || { r: 0, g: 0, b: 0, n: 0 };
+      e.r += r;
+      e.g += g;
+      e.b += b;
+      e.n++;
+      buckets.set(key, e);
+    }
+
+    let best = null;
+    for (const e of buckets.values()) {
+      if (!best || e.n > best.n) best = e;
+    }
+    const { h, s } = rgbToHsl(best.r / best.n, best.g / best.n, best.b / best.n);
+    return { h: Math.round(h), s: Math.round(s) };
+  } catch {
+    return null;
+  }
+}
+
+function rgbToHsl(r, g, b) {
+  r /= 255;
+  g /= 255;
+  b /= 255;
+  const max = Math.max(r, g, b);
+  const min = Math.min(r, g, b);
+  const l = (max + min) / 2;
+  if (max === min) return { h: 0, s: 0, l: l * 100 };
+
+  const d = max - min;
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h;
+  if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+  else if (max === g) h = ((b - r) / d + 2) * 60;
+  else h = ((r - g) / d + 4) * 60;
+  return { h, s: s * 100, l: l * 100 };
+}
+
+// Same hue everywhere: dark wall, a slightly lighter dark placard, pale ink
+function applyPalette({ h, s }) {
+  const root = document.documentElement.style;
+  root.setProperty("--wall", `hsl(${h} ${Math.min(s, 40)}% 12%)`);
+  root.setProperty("--placard", `hsl(${h} ${Math.min(s, 30)}% 18%)`);
+  root.setProperty("--ink", `hsl(${h} 12% 88%)`);
+  root.setProperty("--ink-soft", `hsl(${h} 8% 62%)`);
+  root.setProperty("--accent", `hsl(${h} 45% 68%)`);
+  root.setProperty("--rule", `hsl(${h} 12% 30%)`);
+}
+
+function render(item) {
+  document.getElementById("loading").hidden = true;
+  document.getElementById("error").hidden = true;
+
+  const img = document.getElementById("art-image");
+  img.src = item.image;
+  img.alt = `${item.title}, ${item.artist}`;
+
+  document.getElementById("art-title").textContent = item.title;
+  document.getElementById("art-artist").textContent = item.artist;
+  document.getElementById("art-meta").textContent = [item.date, item.medium]
+    .filter(Boolean)
+    .join(" · ");
+  document.getElementById("art-fact").textContent = item.fact || "";
+
+  const source = document.getElementById("fact-source");
+  if (item.fact && item.factUrl) {
+    source.href = item.factUrl;
+    source.hidden = false;
+  } else {
+    source.hidden = true;
+  }
+
+  const link = document.getElementById("art-link");
+  if (item.url) {
+    link.href = item.url;
+    link.hidden = false;
+  } else {
+    link.hidden = true;
+  }
+
+  document.getElementById("artwork").hidden = false;
+}
+
+function showError() {
+  document.getElementById("loading").hidden = true;
+  document.getElementById("error").hidden = false;
+}
+
+// Refresh guard: a generous daily cap so the button can't be used to
+// hammer the Met and Wikipedia APIs
+const DAILY_REFRESH_LIMIT = 25;
+
+async function refreshCountToday() {
+  const { refreshes } = await chrome.storage.local.get(["refreshes"]);
+  return refreshes?.date === localDateStr() ? refreshes.count : 0;
+}
+
+async function applyRefreshLimitState() {
+  if ((await refreshCountToday()) >= DAILY_REFRESH_LIMIT) {
+    const btn = document.getElementById("refresh");
+    btn.disabled = true;
+    btn.title = chrome.i18n.getMessage("limitReached");
+  }
+}
+
+document.getElementById("refresh").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  const count = await refreshCountToday();
+  if (count >= DAILY_REFRESH_LIMIT) {
+    btn.disabled = true;
+    btn.title = chrome.i18n.getMessage("limitReached");
+    return;
+  }
+  await chrome.storage.local.set({
+    refreshes: { date: localDateStr(), count: count + 1 },
+  });
+
+  btn.disabled = true;
+  btn.classList.add("loading");
+  try {
+    await loadFresh();
+  } catch (err) {
+    console.error("Failed to fetch another artwork:", err);
+  } finally {
+    btn.classList.remove("loading");
+    btn.disabled = false;
+    await applyRefreshLimitState();
+  }
+});
+
+// UI strings from _locales, following the browser language
+function localize() {
+  const t = (key) => chrome.i18n.getMessage(key);
+  document.getElementById("loading").textContent = t("loading");
+  document.querySelector("#error p").textContent = t("errorText");
+  document.getElementById("fact-source").textContent = t("fromWikipedia");
+  document.getElementById("art-link").textContent = t("viewAtMuseum");
+  const btn = document.getElementById("refresh");
+  btn.title = t("showAnother");
+  btn.setAttribute("aria-label", t("showAnother"));
+}
+
+localize();
+init();
+applyRefreshLimitState();

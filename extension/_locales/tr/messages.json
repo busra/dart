@@ -1,0 +1,20 @@
+{
+  "loading": {
+    "message": "Günün eseri getiriliyor…"
+  },
+  "errorText": {
+    "message": "Günün eseri getirilemedi. Bağlantını kontrol edip sekmeyi yenile."
+  },
+  "fromWikipedia": {
+    "message": "Wikipedia'dan"
+  },
+  "viewAtMuseum": {
+    "message": "Müzede görüntüle"
+  },
+  "showAnother": {
+    "message": "Başka bir eser göster"
+  },
+  "limitReached": {
+    "message": "Bugünlük bu kadar, yarın görüşürüz"
+  }
+}
