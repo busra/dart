@@ -20,8 +20,8 @@ async function init() {
   const { today, seenIds = [] } = await chrome.storage.local.get(["today", "seenIds"]);
 
   if (today?.date === todayStr) {
-    await ensurePalette(today.item, true);
     render(today.item);
+    await ensurePalette(today.item, true);
     return;
   }
 
@@ -56,19 +56,25 @@ async function loadFresh() {
       throw err;
     }
   }
-  if (!item.fact) {
-    const blurb = await fetchBlurb(item);
-    if (blurb) {
-      item.fact = blurb.text;
-      item.factUrl = blurb.url;
-    }
-  }
-  await ensurePalette(item, false);
+  // Show the artwork as soon as it's picked; the story and the colors
+  // follow when they arrive instead of holding up the first paint
   await chrome.storage.local.set({
     today: { date: todayStr, item },
     seenIds: [...seenIds, item.id],
   });
   render(item);
+
+  const [blurb] = await Promise.all([
+    item.fact ? null : fetchBlurb(item),
+    ensurePalette(item, false),
+  ]);
+  if (blurb) {
+    item.fact = blurb.text;
+    item.factUrl = blurb.url;
+  }
+  await chrome.storage.local.set({ today: { date: todayStr, item } });
+  // A newer pick (refresh clicked meanwhile) owns the page now
+  if (currentItemId === item.id) render(item);
 }
 
 // Browser UI language decides the summary language; en is the fallback
@@ -299,22 +305,23 @@ function toItem(obj) {
 
 // --- Palette: derive page colors from the painting itself ---
 
-// Computes the palette once and stores it with the item; applies it if present.
+// Computes the palette once, stores it with the item and applies it.
+// render() applies a palette the item already carries.
 // persist=true also writes the updated item back (for cached items from
 // before this feature existed).
 async function ensurePalette(item, persist) {
-  if (!item.palette) {
-    const palette = await extractPalette(item.image);
-    if (palette) {
-      item.palette = palette;
-      if (persist) {
-        await chrome.storage.local.set({
-          today: { date: localDateStr(), item },
-        });
-      }
-    }
+  if (item.palette) return;
+  const palette = await extractPalette(item.image);
+  if (!palette) return;
+  item.palette = palette;
+  // The page may have moved on to another artwork while this ran
+  if (currentItemId !== item.id) return;
+  applyPalette(palette);
+  if (persist) {
+    await chrome.storage.local.set({
+      today: { date: localDateStr(), item },
+    });
   }
-  if (item.palette) applyPalette(item.palette);
 }
 
 // Dominant color via coarse RGB bucketing on a downscaled copy.
@@ -385,7 +392,12 @@ function applyPalette({ h, s }) {
   root.setProperty("--rule", `hsl(${h} 12% 30%)`);
 }
 
+// Id of the artwork on screen, so late async work can tell if it's stale
+let currentItemId = null;
+
 function render(item) {
+  currentItemId = item.id;
+  if (item.palette) applyPalette(item.palette);
   document.getElementById("loading").hidden = true;
   document.getElementById("error").hidden = true;
 
