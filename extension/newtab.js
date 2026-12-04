@@ -1,5 +1,3 @@
-const MET_BASE = "https://collectionapi.metmuseum.org/public/collection/v1";
-
 // Every network call gets a deadline: a stalled API must not leave the tab
 // on the loading text forever. A timeout rejects like a network error.
 const FETCH_TIMEOUT_MS = 8000;
@@ -77,7 +75,10 @@ async function pickAndSave(todayStr) {
 // artwork and saved with it.
 async function showAndEnrich(item) {
   render(item);
-  const needsBlurb = !item.fact && !item.blurbTried;
+  // A museum's own text is English; in a supported UI language a localized
+  // Wikipedia summary is still worth a try
+  const wantsLocal = item.fact && item.factLang !== UI_LANG && SUMMARY_LANGS.includes(UI_LANG);
+  const needsBlurb = (!item.fact || wantsLocal) && !item.blurbTried;
   if (!needsBlurb && item.palette) return;
 
   const [blurb] = await Promise.all([
@@ -86,9 +87,14 @@ async function showAndEnrich(item) {
   ]);
   if (needsBlurb) {
     item.blurbTried = true;
-    if (blurb) {
+    // A one-line local stub ("French painter.") doesn't beat a museum's
+    // paragraph, even in the reader's own language
+    const beatsMuseumText = blurb?.lang === UI_LANG && blurb.text.length >= 120;
+    if (blurb && (!item.fact || beatsMuseumText)) {
       item.fact = blurb.text;
       item.factUrl = blurb.url;
+      item.factSource = "wikipedia";
+      item.factLang = blurb.lang;
     }
   }
 
@@ -110,7 +116,12 @@ const SUMMARY_LANGS = ["tr", "nl"];
 // Short factual blurb from Wikipedia: the artwork's own page if it has one,
 // otherwise the artist's page. Fails silently: a missing blurb is fine.
 async function fetchBlurb(item) {
-  const rawArtist = item.artist && item.artist !== "Unknown artist" ? item.artist : null;
+  // artistKnown is false when the artist line is really a culture ("China"),
+  // which would look up the country; older items don't carry the flag
+  const rawArtist =
+    item.artist && item.artist !== "Unknown artist" && item.artistKnown !== false
+      ? item.artist
+      : null;
   // The Met often appends a parenthetical ("Lippo Vanni (Lippo Vanni di
   // Giovanni)") that breaks exact-title lookups; search with the clean name
   const cleanArtist = rawArtist
@@ -214,6 +225,7 @@ async function wikiSummary(term, lang = "en") {
       title: data.title,
       text: smartTruncate(data.extract),
       url: data.content_urls?.desktop?.page || "",
+      lang,
     };
   } catch {
     return null;
@@ -241,105 +253,14 @@ async function pickItemForDate(dateStr, seenIds) {
   const dateBased = await pickDateBased(dateStr, seenIds);
   if (dateBased) return dateBased;
 
-  // Fallback: random artwork from the Met
-  return pickRandomMet(seenIds);
+  // Otherwise a random artwork from one of the museum shelves (sources.js)
+  return pickFromShelves(seenIds);
 }
 
 // TODO Phase 3: filter art-related events from the Wikipedia REST
 // "on this day" endpoint. Always falls through to random for now.
 async function pickDateBased(dateStr, seenIds) {
   return null;
-}
-
-// The Met object-ID pool is cached for the day: refreshes reuse it
-// instead of re-fetching on every click
-async function getMetPool() {
-  const todayStr = localDateStr();
-  const { metPool } = await chrome.storage.local.get(["metPool"]);
-  if (metPool?.date === todayStr && metPool.ids?.length) return metPool.ids;
-
-  const ids = await fetchMetIds();
-  if (!ids?.length) throw new Error("Met returned no object IDs");
-
-  await chrome.storage.local.set({ metPool: { date: todayStr, ids } });
-  return ids;
-}
-
-// Primary: the /objects endpoint lists a department's object IDs directly,
-// without the /search endpoint (which has started returning HTTP 410).
-// Secondary: the old search path, in case /objects is unavailable too.
-async function fetchMetIds() {
-  try {
-    const res = await fetchWithTimeout(`${MET_BASE}/objects?departmentIds=11`);
-    if (res.ok) {
-      const { objectIDs } = await res.json();
-      if (objectIDs?.length) return objectIDs;
-    }
-  } catch (e) {
-    console.warn("Met /objects failed, trying /search:", e);
-  }
-
-  try {
-    const res = await fetchWithTimeout(
-      `${MET_BASE}/search?hasImages=true&departmentId=11&q=painting`
-    );
-    if (res.ok) {
-      const { objectIDs } = await res.json();
-      if (objectIDs?.length) return objectIDs;
-    }
-  } catch (e) {
-    console.warn("Met /search fallback failed:", e);
-  }
-
-  return null;
-}
-
-async function pickRandomMet(seenIds) {
-  const objectIDs = await getMetPool();
-
-  const seen = new Set(seenIds);
-  const candidates = objectIDs.filter((id) => !seen.has(id));
-  if (!candidates.length) throw new Error("No unseen artworks left");
-
-  // Look up a few random objects at once until one is a public-domain object
-  // with an image. The pool is unfiltered, so expect several misses; batches
-  // keep the worst case at a few timeouts instead of fifteen in a row.
-  const BATCH = 3;
-  const ROUNDS = 5;
-  for (let round = 0; round < ROUNDS; round++) {
-    const ids = Array.from({ length: BATCH }, () =>
-      candidates[Math.floor(Math.random() * candidates.length)]
-    );
-    const objects = await Promise.all(ids.map(fetchMetObject));
-    const hit = objects.find((obj) => obj?.isPublicDomain && obj.primaryImageSmall);
-    if (hit) return toItem(hit);
-  }
-  throw new Error("No suitable artwork found");
-}
-
-// One object lookup; a slow or failed object counts as a miss, not an error
-async function fetchMetObject(id) {
-  try {
-    const res = await fetchWithTimeout(`${MET_BASE}/objects/${id}`);
-    return res.ok ? await res.json() : null;
-  } catch {
-    return null;
-  }
-}
-
-function toItem(obj) {
-  return {
-    id: obj.objectID,
-    title: obj.title || "Untitled",
-    artist: obj.artistDisplayName || "Unknown artist",
-    wikidata: obj.artistWikidata_URL || "",
-    date: obj.objectDate || "",
-    medium: obj.medium || "",
-    department: obj.department || "",
-    image: obj.primaryImageSmall,
-    url: obj.objectURL || "",
-    fact: "", // Phase 3: filled from the curated story pipeline
-  };
 }
 
 // --- Palette: derive page colors from the painting itself ---
@@ -440,13 +361,15 @@ function render(item) {
 
   document.getElementById("art-title").textContent = item.title;
   document.getElementById("art-artist").textContent = item.artist;
-  document.getElementById("art-meta").textContent = [item.date, item.medium]
+  document.getElementById("art-meta").textContent = [item.date, item.medium, item.museum]
     .filter(Boolean)
     .join(" · ");
   document.getElementById("art-fact").textContent = item.fact || "";
 
   const source = document.getElementById("fact-source");
-  if (item.fact && item.factUrl) {
+  // Only Wikipedia text needs a credit; a museum's own text is covered by
+  // the museum link (items from before v0.3 have no factSource)
+  if (item.fact && item.factUrl && item.factSource !== "museum") {
     source.href = item.factUrl;
     source.hidden = false;
   } else {
@@ -564,5 +487,7 @@ function localize() {
 }
 
 localize();
+// v0.2 cached a single Met pool under this key; v0.3 keeps one per department
+chrome.storage.local.remove("metPool");
 init();
 applyRefreshLimitState();

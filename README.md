@@ -1,14 +1,15 @@
 # Dart, art of the day
 
-A Chrome new-tab extension: one public-domain artwork from The Met and a short story about it on every new tab.
+A Chrome new-tab extension: one public-domain artwork and a short story about it on every new tab.
 
-- Artwork from [The Met Collection API](https://metmuseum.github.io/), story from Wikipedia (localized when the browser runs in Turkish or Dutch)
+- Artwork from [The Met Collection API](https://metmuseum.github.io/) (European, Asian, Islamic, African/Oceanic/American art and the Lehman Collection) and the [Cleveland Museum of Art Open Access API](https://openaccess-api.clevelandart.org/)
+- Story from the museum's own text where it has one, otherwise from Wikipedia (localized when the browser runs in Turkish or Dutch)
 - Page colors are derived from the painting itself
 - One artwork per day, with a refresh button capped at 25 extra picks a day
 
 ## Layout
 
-- `extension/` — the extension source (Manifest V3)
+- `extension/` — the extension source (Manifest V3); `sources.js` lists the museums and departments artworks are drawn from
 - `store/` — Chrome Web Store screenshots, promo tiles and icon
 
 ## Run locally
