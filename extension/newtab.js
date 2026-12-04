@@ -113,9 +113,12 @@ async function fetchBlurb(item) {
   const rawArtist = item.artist && item.artist !== "Unknown artist" ? item.artist : null;
   // The Met often appends a parenthetical ("Lippo Vanni (Lippo Vanni di
   // Giovanni)") that breaks exact-title lookups; search with the clean name
-  const artist = rawArtist
+  const cleanArtist = rawArtist
     ? rawArtist.replace(/\s*\(.*?\)\s*/g, " ").trim()
     : null;
+  // "French Painter" is an attribution, not a person: looking it up finds
+  // "List of French painters", and its "surname" matches any art article
+  const artist = cleanArtist && !isAnonymousArtist(cleanArtist) ? cleanArtist : null;
 
   // Try the artwork title first (strip any parenthetical, Met titles are long)
   const cleanTitle = item.title.replace(/\s*\(.*?\)\s*/g, " ").trim();
@@ -181,6 +184,14 @@ async function localizedSummary(enSummary) {
 
 // A summary found by artwork title should mention the artist's surname,
 // otherwise it's probably an unrelated page that happens to share the name
+// Met attributions for unnamed makers: "French Painter", "Netherlandish
+// Painter", "Italian (Florentine) Painter" (parenthetical already stripped),
+// "Unknown", "Anonymous". Named masters ("Master of the …") are real pages.
+function isAnonymousArtist(name) {
+  return /(^|\s)(painter|artist|sculptor|maker|school)s?$/i.test(name) ||
+    /^(unknown|anonymous)\b/i.test(name);
+}
+
 function isRelevant(text, artist) {
   if (!artist) return false;
   const parts = artist.trim().split(/\s+/);
@@ -195,8 +206,10 @@ async function wikiSummary(term, lang = "en") {
     );
     if (!res.ok) return null;
     const data = await res.json();
-    // "standard" filters out disambiguation and missing pages
+    // "standard" filters out disambiguation and missing pages; list pages
+    // are "standard" too but never tell a story
     if (data.type !== "standard" || !data.extract) return null;
+    if (/^(list|lists|index) of\b/i.test(data.title)) return null;
     return {
       title: data.title,
       text: smartTruncate(data.extract),
