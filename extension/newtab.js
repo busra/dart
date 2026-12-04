@@ -1,5 +1,13 @@
 const MET_BASE = "https://collectionapi.metmuseum.org/public/collection/v1";
 
+// Every network call gets a deadline: a stalled API must not leave the tab
+// on the loading text forever. A timeout rejects like a network error.
+const FETCH_TIMEOUT_MS = 8000;
+
+function fetchWithTimeout(url, ms = FETCH_TIMEOUT_MS) {
+  return fetch(url, { signal: AbortSignal.timeout(ms) });
+}
+
 // Local date, not UTC: midnight rollover should follow the user's clock
 function localDateStr() {
   const d = new Date();
@@ -102,7 +110,7 @@ async function wikidataArtistSummary(wikidataUrl) {
   try {
     const qid = wikidataUrl.match(/Q\d+/)?.[0];
     if (!qid) return null;
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       "https://www.wikidata.org/w/api.php?action=wbgetentities&format=json&origin=*" +
         `&ids=${qid}&props=sitelinks&sitefilter=enwiki`
     );
@@ -122,7 +130,7 @@ async function wikidataArtistSummary(wikidataUrl) {
 async function localizedSummary(enSummary) {
   if (!SUMMARY_LANGS.includes(UI_LANG)) return enSummary;
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       "https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*" +
         `&prop=langlinks&lllang=${UI_LANG}&redirects=1&titles=${encodeURIComponent(enSummary.title)}`
     );
@@ -150,7 +158,7 @@ function isRelevant(text, artist) {
 
 async function wikiSummary(term, lang = "en") {
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `https://${lang}.wikipedia.org/api/rest_v1/page/summary/${encodeURIComponent(term)}`
     );
     if (!res.ok) return null;
@@ -217,7 +225,7 @@ async function getMetPool() {
 // Secondary: the old search path, in case /objects is unavailable too.
 async function fetchMetIds() {
   try {
-    const res = await fetch(`${MET_BASE}/objects?departmentIds=11`);
+    const res = await fetchWithTimeout(`${MET_BASE}/objects?departmentIds=11`);
     if (res.ok) {
       const { objectIDs } = await res.json();
       if (objectIDs?.length) return objectIDs;
@@ -227,7 +235,7 @@ async function fetchMetIds() {
   }
 
   try {
-    const res = await fetch(
+    const res = await fetchWithTimeout(
       `${MET_BASE}/search?hasImages=true&departmentId=11&q=painting`
     );
     if (res.ok) {
@@ -248,30 +256,45 @@ async function pickRandomMet(seenIds) {
   const candidates = objectIDs.filter((id) => !seen.has(id));
   if (!candidates.length) throw new Error("No unseen artworks left");
 
-  // Retry until we hit a public-domain object with an image. The pool is
-  // unfiltered now, so allow more attempts than the old search-based pool.
-  for (let attempt = 0; attempt < 15; attempt++) {
-    const id = candidates[Math.floor(Math.random() * candidates.length)];
-    const objRes = await fetch(`${MET_BASE}/objects/${id}`);
-    if (!objRes.ok) continue;
-    const obj = await objRes.json();
-
-    if (obj.isPublicDomain && obj.primaryImageSmall) {
-      return {
-        id: obj.objectID,
-        title: obj.title || "Untitled",
-        artist: obj.artistDisplayName || "Unknown artist",
-        wikidata: obj.artistWikidata_URL || "",
-        date: obj.objectDate || "",
-        medium: obj.medium || "",
-        department: obj.department || "",
-        image: obj.primaryImageSmall,
-        url: obj.objectURL || "",
-        fact: "", // Phase 3: filled from the curated story pipeline
-      };
-    }
+  // Look up a few random objects at once until one is a public-domain object
+  // with an image. The pool is unfiltered, so expect several misses; batches
+  // keep the worst case at a few timeouts instead of fifteen in a row.
+  const BATCH = 3;
+  const ROUNDS = 5;
+  for (let round = 0; round < ROUNDS; round++) {
+    const ids = Array.from({ length: BATCH }, () =>
+      candidates[Math.floor(Math.random() * candidates.length)]
+    );
+    const objects = await Promise.all(ids.map(fetchMetObject));
+    const hit = objects.find((obj) => obj?.isPublicDomain && obj.primaryImageSmall);
+    if (hit) return toItem(hit);
   }
   throw new Error("No suitable artwork found");
+}
+
+// One object lookup; a slow or failed object counts as a miss, not an error
+async function fetchMetObject(id) {
+  try {
+    const res = await fetchWithTimeout(`${MET_BASE}/objects/${id}`);
+    return res.ok ? await res.json() : null;
+  } catch {
+    return null;
+  }
+}
+
+function toItem(obj) {
+  return {
+    id: obj.objectID,
+    title: obj.title || "Untitled",
+    artist: obj.artistDisplayName || "Unknown artist",
+    wikidata: obj.artistWikidata_URL || "",
+    date: obj.objectDate || "",
+    medium: obj.medium || "",
+    department: obj.department || "",
+    image: obj.primaryImageSmall,
+    url: obj.objectURL || "",
+    fact: "", // Phase 3: filled from the curated story pipeline
+  };
 }
 
 // --- Palette: derive page colors from the painting itself ---
@@ -298,7 +321,7 @@ async function ensurePalette(item, persist) {
 // We only keep hue and saturation; lightness is fixed per role.
 async function extractPalette(imageUrl) {
   try {
-    const res = await fetch(imageUrl);
+    const res = await fetchWithTimeout(imageUrl);
     if (!res.ok) return null;
     const bitmap = await createImageBitmap(await res.blob());
 
