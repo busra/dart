@@ -6,16 +6,16 @@
 const MET_BASE = "https://collectionapi.metmuseum.org/public/collection/v1";
 const CMA_BASE = "https://openaccess-api.clevelandart.org/api/artworks/";
 
-// Met departments whose objects are mostly public domain with an image.
-// Drawings and Prints (too few hits) and Modern Art (rarely public domain)
-// are left out on purpose.
+// Met department lists aren't filterable by type, so only departments that
+// are mostly paintings are used, and each object's classification is checked
+// (the Lehman Collection also holds drawings and decorative arts). Asian and
+// Islamic art at the Met is mostly objects (ceramics, textiles, snuff
+// bottles); their paintings come from Cleveland instead, whose API filters
+// by type on the server.
 const SHELVES = [
   { source: "met", dept: 11, weight: 3 }, // European Paintings
-  { source: "met", dept: 6, weight: 2 }, // Asian Art
-  { source: "met", dept: 14, weight: 1 }, // Islamic Art
-  { source: "met", dept: 5, weight: 1 }, // Arts of Africa, Oceania, and the Americas
   { source: "met", dept: 15, weight: 1 }, // The Robert Lehman Collection
-  { source: "cma", weight: 2 }, // Cleveland Museum of Art, paintings
+  { source: "cma", weight: 3 }, // Cleveland Museum of Art, paintings of every region
 ];
 
 class PoolExhausted extends Error {}
@@ -49,8 +49,8 @@ function weightedOrder(shelves) {
 
 // --- The Met ---
 
-// A department's object-ID list changes slowly and can be large (Asian Art
-// is ~37k ids), so it's cached for a week rather than refetched daily
+// A department's object-ID list changes slowly and can be large (Lehman
+// alone is ~2.6k ids), so it's cached for a week rather than refetched daily
 const MET_POOL_MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 async function getMetPool(dept) {
@@ -87,10 +87,20 @@ async function pickMet(dept, seen) {
       candidates[Math.floor(Math.random() * candidates.length)]
     );
     const objects = await Promise.all(ids.map(fetchMetObject));
-    const hit = objects.find((obj) => obj?.isPublicDomain && obj.primaryImageSmall);
+    const hit = objects.find(
+      (obj) => obj?.isPublicDomain && obj.primaryImageSmall && isMetPainting(obj)
+    );
     if (hit) return metItem(hit);
   }
   return null;
+}
+
+function isMetPainting(obj) {
+  // Some paintings only have an old black-and-white photo ("ep87.2.bw.R.jpg")
+  if (/\.bw\./i.test(obj.primaryImageSmall)) return false;
+  // Portrait miniatures are thumbnail-sized ovals on a white backdrop
+  return /^paintings$/i.test(obj.classification || "") ||
+    /^painting$/i.test(obj.objectName || "");
 }
 
 // One object lookup; a slow or failed object counts as a miss, not an error
@@ -108,8 +118,8 @@ function metItem(obj) {
     id: `met:${obj.objectID}`,
     museum: "The Met",
     title: obj.title || "Untitled",
-    // Objects without a named maker (much of Asian and Islamic art) are
-    // better described by their culture than by "Unknown artist"
+    // Works without a named maker are better described by their culture
+    // than by "Unknown artist"
     artist: obj.artistDisplayName || obj.culture || "Unknown artist",
     artistKnown: Boolean(obj.artistDisplayName),
     wikidata: obj.artistWikidata_URL || "",
@@ -131,7 +141,7 @@ const CMA_QUERY = "cc0=1&has_image=1&type=Painting";
 async function pickCleveland(seen) {
   const { cmaTotal = 3900 } = await chrome.storage.local.get(["cmaTotal"]);
 
-  for (let attempt = 0; attempt < 3; attempt++) {
+  for (let attempt = 0; attempt < 5; attempt++) {
     const skip = Math.floor(Math.random() * cmaTotal);
     const res = await fetchWithTimeout(`${CMA_BASE}?${CMA_QUERY}&limit=1&skip=${skip}`);
     if (!res.ok) throw new Error(`Cleveland: ${res.status}`);
@@ -140,9 +150,20 @@ async function pickCleveland(seen) {
       await chrome.storage.local.set({ cmaTotal: info.total });
     }
     const art = data?.[0];
-    if (art?.images?.web?.url && !seen.has(`cma:${art.id}`)) return clevelandItem(art);
+    if (art && isGoodCleveland(art) && !seen.has(`cma:${art.id}`)) return clevelandItem(art);
   }
   return null;
+}
+
+// "Painting" also covers manuscript pages that are only script, such as
+// palm-leaf sutra folios: skip text pages and long strips that would show
+// as a thin band across the screen
+function isGoodCleveland(art) {
+  const web = art.images?.web;
+  if (!web?.url) return false;
+  if (/^text\b/i.test(art.title || "")) return false;
+  const ratio = Number(web.width) / Number(web.height);
+  return !(ratio > 3 || ratio < 1 / 3);
 }
 
 function clevelandItem(art) {

@@ -79,7 +79,7 @@ async function showAndEnrich(item) {
   // Wikipedia summary is still worth a try
   const wantsLocal = item.fact && item.factLang !== UI_LANG && SUMMARY_LANGS.includes(UI_LANG);
   const needsBlurb = (!item.fact || wantsLocal) && !item.blurbTried;
-  if (!needsBlurb && item.palette) return;
+  if (!needsBlurb && hasCurrentPalette(item)) return;
 
   const [blurb] = await Promise.all([
     needsBlurb ? fetchBlurb(item) : null,
@@ -147,7 +147,7 @@ async function fetchBlurb(item) {
 
   if (artist) {
     const artistSummary = await wikiSummary(artist);
-    if (artistSummary) return localizedSummary(artistSummary);
+    if (artistSummary && isAboutArtist(artistSummary)) return localizedSummary(artistSummary);
   }
   return null;
 }
@@ -203,6 +203,16 @@ function isAnonymousArtist(name) {
     /^(unknown|anonymous)\b/i.test(name);
 }
 
+// A plain name lookup can land on a namesake ("Nicholas Dixon" the
+// miniaturist → Nick Dixon the TV presenter): the page must be about a
+// maker of art. Wikidata's short description ("English portrait painter")
+// or the opening sentence tells.
+function isAboutArtist(summary) {
+  const ART_WORDS = /\b(paint|artist|sculpt|engrav|draughts|drafts|illustrat|printmak|miniatur|etcher|calligraph|potter|art\b)/i;
+  const firstSentence = summary.text.split(/(?<=[.!?])\s/)[0];
+  return ART_WORDS.test(summary.description || "") || ART_WORDS.test(firstSentence);
+}
+
 function isRelevant(text, artist) {
   if (!artist) return false;
   const parts = artist.trim().split(/\s+/);
@@ -225,6 +235,7 @@ async function wikiSummary(term, lang = "en") {
       title: data.title,
       text: smartTruncate(data.extract),
       url: data.content_urls?.desktop?.page || "",
+      description: data.description || "",
       lang,
     };
   } catch {
@@ -268,15 +279,33 @@ async function pickDateBased(dateStr, seenIds) {
 // Computes the palette once, stores it on the item and applies it.
 // render() applies a palette the item already carries.
 async function ensurePalette(item) {
-  if (item.palette) return;
+  if (hasCurrentPalette(item)) return;
   const palette = await extractPalette(item.image);
-  if (!palette) return;
-  item.palette = palette;
   // The page may have moved on to another artwork while this ran
-  if (currentItemId === item.id) applyPalette(palette);
+  if (currentItemId !== item.id) {
+    if (palette) item.palette = palette;
+    return;
+  }
+  if (palette) {
+    item.palette = palette;
+    applyPalette(palette);
+  } else {
+    // Never leave the previous artwork's colors around this one
+    resetPalette();
+  }
 }
 
-// Dominant color via coarse RGB bucketing on a downscaled copy.
+function hasCurrentPalette(item) {
+  return item.palette?.v === PALETTE_VERSION;
+}
+
+// Bump when extractPalette changes, so cached items get recomputed
+const PALETTE_VERSION = 2;
+
+// The painting's own color: coarse RGB buckets on a downscaled copy, where
+// grey, near-white and near-black pixels (paper, backdrops, dark varnish)
+// don't count and more saturated buckets weigh more. A painting that is
+// almost all neutral (an ink drawing) falls back to its plain dominant tone.
 // We only keep hue and saturation; lightness is fixed per role.
 async function extractPalette(imageUrl) {
   try {
@@ -290,29 +319,44 @@ async function extractPalette(imageUrl) {
     ctx.drawImage(bitmap, 0, 0, size, size);
     const { data } = ctx.getImageData(0, 0, size, size);
 
-    const buckets = new Map();
+    const all = new Map();
+    const colorful = new Map();
+    let colorfulCount = 0;
     for (let i = 0; i < data.length; i += 4) {
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
       const key = `${r >> 5}-${g >> 5}-${b >> 5}`;
-      const e = buckets.get(key) || { r: 0, g: 0, b: 0, n: 0 };
-      e.r += r;
-      e.g += g;
-      e.b += b;
-      e.n++;
-      buckets.set(key, e);
+      addToBucket(all, key, r, g, b, 1);
+
+      const { s, l } = rgbToHsl(r, g, b);
+      if (s >= 12 && l >= 6 && l <= 90) {
+        addToBucket(colorful, key, r, g, b, s / 100);
+        colorfulCount++;
+      }
     }
 
+    const pixels = data.length / 4;
+    const buckets = colorfulCount >= pixels * 0.03 ? colorful : all;
     let best = null;
     for (const e of buckets.values()) {
-      if (!best || e.n > best.n) best = e;
+      if (!best || e.w > best.w) best = e;
     }
     const { h, s } = rgbToHsl(best.r / best.n, best.g / best.n, best.b / best.n);
-    return { h: Math.round(h), s: Math.round(s) };
+    return { h: Math.round(h), s: Math.round(s), v: PALETTE_VERSION };
   } catch {
     return null;
   }
+}
+
+function addToBucket(buckets, key, r, g, b, weight) {
+  const e = buckets.get(key) || { r: 0, g: 0, b: 0, n: 0, w: 0 };
+  e.r += r;
+  e.g += g;
+  e.b += b;
+  e.n++;
+  e.w += weight;
+  buckets.set(key, e);
 }
 
 function rgbToHsl(r, g, b) {
@@ -334,6 +378,13 @@ function rgbToHsl(r, g, b) {
 }
 
 // Same hue everywhere: dark wall, a slightly lighter dark placard, pale ink
+const PALETTE_VARS = ["--wall", "--placard", "--ink", "--ink-soft", "--accent", "--rule"];
+
+// Back to the neutral gallery colors from newtab.css
+function resetPalette() {
+  for (const v of PALETTE_VARS) document.documentElement.style.removeProperty(v);
+}
+
 function applyPalette({ h, s }) {
   const root = document.documentElement.style;
   root.setProperty("--wall", `hsl(${h} ${Math.min(s, 40)}% 12%)`);
@@ -349,7 +400,7 @@ let currentItemId = null;
 
 function render(item) {
   currentItemId = item.id;
-  if (item.palette) applyPalette(item.palette);
+  if (hasCurrentPalette(item)) applyPalette(item.palette);
   document.getElementById("loading").hidden = true;
   document.getElementById("error").hidden = true;
 

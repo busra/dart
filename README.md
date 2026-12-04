@@ -2,9 +2,9 @@
 
 A Chrome new-tab extension: one public-domain artwork and a short story about it on every new tab.
 
-- Artwork from [The Met Collection API](https://metmuseum.github.io/) (European, Asian, Islamic, African/Oceanic/American art and the Lehman Collection) and the [Cleveland Museum of Art Open Access API](https://openaccess-api.clevelandart.org/)
+- Paintings from [The Met Collection API](https://metmuseum.github.io/) (European Paintings and the Lehman Collection) and the [Cleveland Museum of Art Open Access API](https://openaccess-api.clevelandart.org/) (paintings from every region)
 - Story from the museum's own text where it has one, otherwise from Wikipedia (localized when the browser runs in Turkish or Dutch)
-- Page colors are derived from the painting itself
+- Page colors are derived from the painting's own dominant color
 - One artwork per day, with a refresh button capped at 25 extra picks a day
 
 ## Layout
