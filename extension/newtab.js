@@ -27,12 +27,12 @@ async function init() {
       if (today?.date === todayStr) return today.item;
       return pickAndSave(todayStr);
     });
-    await showAndEnrich(item);
+    await prepareAndShow(item);
   } catch (err) {
     console.error("Failed to pick today's artwork:", err);
     // Fallback: show yesterday's item if we have one, otherwise the error state
     if (today?.item) {
-      render(today.item);
+      swapTo(today.item);
     } else {
       showError();
     }
@@ -44,7 +44,7 @@ async function init() {
 async function loadFresh() {
   const todayStr = localDateStr();
   const item = await navigator.locks.request(PICK_LOCK, () => pickAndSave(todayStr));
-  await showAndEnrich(item);
+  await prepareAndShow(item);
 }
 
 // Call with PICK_LOCK held
@@ -70,43 +70,95 @@ async function pickAndSave(todayStr) {
   return item;
 }
 
-// Shows the artwork right away; the story and the colors follow when they
-// arrive instead of holding up the first paint. Each is looked up once per
+// Everything that changes the layout (image, story) is ready before the
+// artwork is swapped in, so the page changes once instead of growing and
+// shrinking as pieces arrive. A slow source gets a deadline: what's late is
+// saved for the next tab rather than shown mid-view, except the colors,
+// which fade in without moving anything. Each piece is looked up once per
 // artwork and saved with it.
-async function showAndEnrich(item) {
-  render(item);
+const PREPARE_DEADLINE_MS = 4000;
+
+async function prepareAndShow(item) {
+  const blurbTask = needsBlurb(item) ? fetchBlurb(item).then((b) => applyBlurb(item, b)) : null;
+  const paletteTask = hasCurrentPalette(item)
+    ? null
+    : extractPalette(item.image).then((p) => {
+        if (p) item.palette = p;
+      });
+  const all = Promise.all([blurbTask, paletteTask, preloadImage(item.image)]);
+
+  await Promise.race([all, sleep(PREPARE_DEADLINE_MS)]);
+  // Render from a snapshot: a story that lands after this must not appear
+  // under an artwork the reader is already looking at
+  await swapTo({ ...item });
+
+  all.then(async () => {
+    if (currentItemId === item.id) {
+      if (hasCurrentPalette(item)) applyPalette(item.palette);
+      // Never leave the previous artwork's colors around this one
+      else resetPalette();
+    }
+    await saveIfStillToday(item);
+  });
+}
+
+function needsBlurb(item) {
   // A museum's own text is English; in a supported UI language a localized
   // Wikipedia summary is still worth a try
   const wantsLocal = item.fact && item.factLang !== UI_LANG && SUMMARY_LANGS.includes(UI_LANG);
-  const needsBlurb = (!item.fact || wantsLocal) && !item.blurbTried;
-  if (!needsBlurb && hasCurrentPalette(item)) return;
+  return (!item.fact || wantsLocal) && !item.blurbTried;
+}
 
-  const [blurb] = await Promise.all([
-    needsBlurb ? fetchBlurb(item) : null,
-    ensurePalette(item),
-  ]);
-  if (needsBlurb) {
-    item.blurbTried = true;
-    // A one-line local stub ("French painter.") doesn't beat a museum's
-    // paragraph, even in the reader's own language
-    const beatsMuseumText = blurb?.lang === UI_LANG && blurb.text.length >= 120;
-    if (blurb && (!item.fact || beatsMuseumText)) {
-      item.fact = blurb.text;
-      item.factUrl = blurb.url;
-      item.factSource = "wikipedia";
-      item.factLang = blurb.lang;
-    }
+function applyBlurb(item, blurb) {
+  item.blurbTried = true;
+  // A one-line local stub ("French painter.") doesn't beat a museum's
+  // paragraph, even in the reader's own language
+  const beatsMuseumText = blurb?.lang === UI_LANG && blurb.text.length >= 120;
+  if (blurb && (!item.fact || beatsMuseumText)) {
+    item.fact = blurb.text;
+    item.factUrl = blurb.url;
+    item.factSource = "wikipedia";
+    item.factLang = blurb.lang;
   }
+}
 
-  // Write back only if this is still today's artwork: a refresh in this or
-  // another tab may have replaced it while we were fetching
+// Write back only if this is still today's artwork: a refresh in this or
+// another tab may have replaced it while we were fetching
+async function saveIfStillToday(item) {
   await navigator.locks.request(PICK_LOCK, async () => {
     const { today } = await chrome.storage.local.get(["today"]);
     if (today?.item?.id === item.id) {
       await chrome.storage.local.set({ today: { date: today.date, item } });
     }
   });
-  if (currentItemId === item.id) render(item);
+}
+
+// Resolves once the image is downloaded and decoded, so swapping it in
+// shows it at its final size at once. A broken image resolves too; the
+// <img> error handler deals with it after the swap.
+function preloadImage(url) {
+  const img = new Image();
+  img.src = url;
+  return img.decode().catch(() => {});
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Fades the current artwork out, renders the new one and fades it in
+const FADE_MS = 250;
+
+async function swapTo(item) {
+  const artwork = document.getElementById("artwork");
+  const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  if (!artwork.hidden && !reduceMotion) {
+    artwork.classList.add("fading");
+    await sleep(FADE_MS);
+  }
+  render(item);
+  // Let the hidden→shown change paint at opacity 0 before fading in
+  requestAnimationFrame(() => requestAnimationFrame(() => artwork.classList.remove("fading")));
 }
 
 // Browser UI language decides the summary language; en is the fallback
@@ -275,25 +327,6 @@ async function pickDateBased(dateStr, seenIds) {
 }
 
 // --- Palette: derive page colors from the painting itself ---
-
-// Computes the palette once, stores it on the item and applies it.
-// render() applies a palette the item already carries.
-async function ensurePalette(item) {
-  if (hasCurrentPalette(item)) return;
-  const palette = await extractPalette(item.image);
-  // The page may have moved on to another artwork while this ran
-  if (currentItemId !== item.id) {
-    if (palette) item.palette = palette;
-    return;
-  }
-  if (palette) {
-    item.palette = palette;
-    applyPalette(palette);
-  } else {
-    // Never leave the previous artwork's colors around this one
-    resetPalette();
-  }
-}
 
 function hasCurrentPalette(item) {
   return item.palette?.v === PALETTE_VERSION;
