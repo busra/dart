@@ -131,6 +131,16 @@ body {
 
 #art-fact:empty { display: none; }
 
+/* Keeps its space so the layout doesn't jump; hides the broken-image icon */
+#artwork img.broken { visibility: hidden; }
+
+#notice {
+  margin-top: 12px;
+  font-size: 13px;
+  font-style: italic;
+  color: var(--accent);
+}
+
 #links {
   margin-top: 12px;
   display: flex;

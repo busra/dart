@@ -16,5 +16,11 @@
   },
   "limitReached": {
     "message": "Genoeg voor vandaag, tot morgen"
+  },
+  "refreshFailed": {
+    "message": "Kon geen ander kunstwerk laden. Probeer het zo opnieuw."
+  },
+  "imageFailed": {
+    "message": "De afbeelding van dit kunstwerk kon niet worden geladen. Probeer het zo opnieuw."
   }
 }

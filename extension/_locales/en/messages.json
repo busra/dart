@@ -16,5 +16,11 @@
   },
   "limitReached": {
     "message": "Enough wandering for today, see you tomorrow"
+  },
+  "refreshFailed": {
+    "message": "Couldn't load another artwork. Try again in a moment."
+  },
+  "imageFailed": {
+    "message": "This artwork's image couldn't be loaded. Try again in a moment."
   }
 }

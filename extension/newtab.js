@@ -419,7 +419,9 @@ function render(item) {
   document.getElementById("loading").hidden = true;
   document.getElementById("error").hidden = true;
 
+  hideNotice();
   const img = document.getElementById("art-image");
+  img.classList.remove("broken");
   img.src = item.image;
   img.alt = `${item.title}, ${item.artist}`;
 
@@ -471,6 +473,20 @@ async function applyRefreshLimitState() {
   }
 }
 
+// Runs a pick with the refresh button showing its spinner
+async function withRefreshSpinner(task) {
+  const btn = document.getElementById("refresh");
+  btn.disabled = true;
+  btn.classList.add("loading");
+  try {
+    await task();
+  } finally {
+    btn.classList.remove("loading");
+    btn.disabled = false;
+    await applyRefreshLimitState();
+  }
+}
+
 document.getElementById("refresh").addEventListener("click", async (e) => {
   const btn = e.currentTarget;
   const count = await refreshCountToday();
@@ -483,18 +499,44 @@ document.getElementById("refresh").addEventListener("click", async (e) => {
     refreshes: { date: localDateStr(), count: count + 1 },
   });
 
-  btn.disabled = true;
-  btn.classList.add("loading");
   try {
-    await loadFresh();
+    await withRefreshSpinner(loadFresh);
   } catch (err) {
     console.error("Failed to fetch another artwork:", err);
-  } finally {
-    btn.classList.remove("loading");
-    btn.disabled = false;
-    await applyRefreshLimitState();
+    showNotice("refreshFailed");
   }
 });
+
+// A dead image link (moved file, CDN hiccup) gets replaced by another
+// artwork automatically, a couple of times per page at most, without
+// counting against the refresh limit
+const MAX_AUTO_REPLACEMENTS = 2;
+let autoReplacements = 0;
+
+document.getElementById("art-image").addEventListener("error", async (e) => {
+  e.currentTarget.classList.add("broken");
+  if (autoReplacements >= MAX_AUTO_REPLACEMENTS) {
+    showNotice("imageFailed");
+    return;
+  }
+  autoReplacements++;
+  try {
+    await withRefreshSpinner(loadFresh);
+  } catch (err) {
+    console.error("Failed to replace a broken image:", err);
+    showNotice("imageFailed");
+  }
+});
+
+function showNotice(key) {
+  const notice = document.getElementById("notice");
+  notice.textContent = chrome.i18n.getMessage(key);
+  notice.hidden = false;
+}
+
+function hideNotice() {
+  document.getElementById("notice").hidden = true;
+}
 
 // UI strings from _locales, following the browser language
 function localize() {

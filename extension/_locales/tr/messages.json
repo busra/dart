@@ -16,5 +16,11 @@
   },
   "limitReached": {
     "message": "Bugünlük bu kadar, yarın görüşürüz"
+  },
+  "refreshFailed": {
+    "message": "Başka bir eser yüklenemedi. Biraz sonra tekrar dene."
+  },
+  "imageFailed": {
+    "message": "Bu eserin görseli yüklenemedi. Biraz sonra tekrar dene."
   }
 }
