@@ -5,6 +5,8 @@
 
 const MET_BASE = "https://collectionapi.metmuseum.org/public/collection/v1";
 const CMA_BASE = "https://openaccess-api.clevelandart.org/api/artworks/";
+const AIC_BASE = "https://api.artic.edu/api/v1/artworks/search";
+const AIC_IIIF = "https://www.artic.edu/iiif/2";
 
 // Met department lists aren't filterable by type, so only departments that
 // are mostly paintings are used, and each object's classification is checked
@@ -16,7 +18,14 @@ const SHELVES = [
   { source: "met", dept: 11, weight: 3 }, // European Paintings
   { source: "met", dept: 15, weight: 1 }, // The Robert Lehman Collection
   { source: "cma", weight: 3 }, // Cleveland Museum of Art, paintings of every region
+  { source: "aic", weight: 2 }, // Art Institute of Chicago, paintings of every region
 ];
+
+const PICKERS = {
+  met: (shelf, seen) => pickMet(shelf.dept, seen),
+  cma: (shelf, seen) => pickCleveland(seen),
+  aic: (shelf, seen) => pickChicago(seen),
+};
 
 class PoolExhausted extends Error {}
 
@@ -26,8 +35,7 @@ async function pickFromShelves(seenIds) {
   let lastError;
   for (const shelf of weightedOrder(SHELVES)) {
     try {
-      const item =
-        shelf.source === "met" ? await pickMet(shelf.dept, seen) : await pickCleveland(seen);
+      const item = await PICKERS[shelf.source](shelf, seen);
       if (item) return item;
     } catch (err) {
       if (err instanceof PoolExhausted) exhausted++;
@@ -162,8 +170,13 @@ function isGoodCleveland(art) {
   const web = art.images?.web;
   if (!web?.url) return false;
   if (/^text\b/i.test(art.title || "")) return false;
-  const ratio = Number(web.width) / Number(web.height);
-  return !(ratio > 3 || ratio < 1 / 3);
+  return hasScreenFriendlyShape(web.width, web.height);
+}
+
+// Long scrolls and strips would show as a thin band across the screen
+function hasScreenFriendlyShape(width, height) {
+  const ratio = Number(width) / Number(height);
+  return ratio >= 1 / 3 && ratio <= 3;
 }
 
 function clevelandItem(art) {
@@ -193,4 +206,79 @@ function clevelandItem(art) {
 function plainText(html) {
   if (!html) return "";
   return new DOMParser().parseFromString(html, "text/html").body.textContent.trim();
+}
+
+// --- Art Institute of Chicago ---
+
+// The search API filters on the server, but won't page past the first 1000
+// hits. Sorting by id in either direction reaches every hit: a random index
+// in the first 1000 is read from the front, any other from the back.
+const AIC_QUERY = JSON.stringify({
+  query: {
+    bool: {
+      filter: [
+        { term: { is_public_domain: true } },
+        { term: { "artwork_type_title.keyword": "Painting" } },
+        { exists: { field: "image_id" } },
+      ],
+    },
+  },
+});
+const AIC_FIELDS = [
+  "id", "title", "artist_title", "place_of_origin", "date_display",
+  "medium_display", "department_title", "image_id", "thumbnail", "description",
+].join(",");
+const AIC_MAX_OFFSET = 1000;
+
+async function pickChicago(seen) {
+  const { aicTotal = 1935 } = await chrome.storage.local.get(["aicTotal"]);
+
+  for (let attempt = 0; attempt < 5; attempt++) {
+    const index = Math.floor(Math.random() * aicTotal);
+    const fromFront = index < AIC_MAX_OFFSET;
+    const params = JSON.parse(AIC_QUERY);
+    params.sort = [{ id: fromFront ? "asc" : "desc" }];
+    const page = fromFront ? index + 1 : aicTotal - index;
+    const url = `${AIC_BASE}?params=${encodeURIComponent(JSON.stringify(params))}` +
+      `&fields=${AIC_FIELDS}&limit=1&page=${Math.min(page, AIC_MAX_OFFSET)}`;
+
+    const res = await fetchWithTimeout(url);
+    if (!res.ok) throw new Error(`Chicago: ${res.status}`);
+    const { pagination, data } = await res.json();
+    if (pagination?.total && pagination.total !== aicTotal) {
+      await chrome.storage.local.set({ aicTotal: pagination.total });
+    }
+    const art = data?.[0];
+    if (art && isGoodChicago(art) && !seen.has(`aic:${art.id}`)) return chicagoItem(art);
+  }
+  return null;
+}
+
+function isGoodChicago(art) {
+  if (!art.image_id) return false;
+  const { width, height } = art.thumbnail || {};
+  return !width || !height || hasScreenFriendlyShape(width, height);
+}
+
+function chicagoItem(art) {
+  // The museum's descriptions are CC BY; the museum name and the link to
+  // its page are shown with every artwork, which credits them
+  const story = plainText(art.description);
+  return {
+    id: `aic:${art.id}`,
+    museum: "Art Institute of Chicago",
+    title: art.title || "Untitled",
+    artist: art.artist_title || art.place_of_origin || "Unknown artist",
+    artistKnown: Boolean(art.artist_title),
+    wikidata: "",
+    date: art.date_display || "",
+    medium: art.medium_display || "",
+    department: art.department_title || "",
+    // 843px wide is the size the museum recommends and caches
+    image: `${AIC_IIIF}/${art.image_id}/full/843,/0/default.jpg`,
+    url: `https://www.artic.edu/artworks/${art.id}`,
+    fact: story ? smartTruncate(story) : "",
+    factSource: story ? "museum" : undefined,
+    factLang: story ? "en" : undefined,
+  };
 }

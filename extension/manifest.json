@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Dart, art of the day",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "One artwork and its story on every new tab.",
   "chrome_url_overrides": {
     "newtab": "newtab.html"
@@ -14,6 +14,8 @@
     "https://images.metmuseum.org/*",
     "https://openaccess-api.clevelandart.org/*",
     "https://openaccess-cdn.clevelandart.org/*",
+    "https://api.artic.edu/*",
+    "https://www.artic.edu/*",
     "https://*.wikipedia.org/*",
     "https://www.wikidata.org/*"
   ],
